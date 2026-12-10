@@ -9,6 +9,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -90,9 +92,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 player.update { it.copy(playing = isPlaying) }
+                if (!isPlaying) saveNow()
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                saveNow()
             }
         })
         viewModelScope.launch {
+            var lastSave = 0L
             while (isActive) {
                 player.update {
                     it.copy(
@@ -102,8 +110,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         playing = exo.isPlaying,
                     )
                 }
+                val now = System.currentTimeMillis()
+                if (exo.isPlaying && now - lastSave >= SAVE_INTERVAL_MS) {
+                    lastSave = now
+                    saveNow()
+                }
                 delay(500)
             }
+        }
+        viewModelScope.launch {
+            val slug = store.lastBook() ?: return@launch
+            val book = store.favorites.first().firstOrNull { it.slug == slug } ?: return@launch
+            load(book, autoPlay = false)
         }
     }
 
@@ -185,26 +203,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun play(book: FavoriteBook) {
-        val tree = folderUri.value ?: run {
+        viewModelScope.launch { load(book, autoPlay = true) }
+    }
+
+    private suspend fun load(book: FavoriteBook, autoPlay: Boolean) {
+        val tree = store.folderUri.first() ?: run {
             messages.tryEmit("Папка не выбрана")
             return
         }
-        viewModelScope.launch {
-            val files = withContext(Dispatchers.IO) {
-                Library.audioFiles(getApplication<Application>(), tree, book.folderName)
-            }
-            if (files.isEmpty()) {
-                messages.tryEmit("Файлы не найдены. Скачайте книгу")
-                return@launch
-            }
-            exo.setMediaItems(files.map { MediaItem.fromUri(it.uri) })
-            exo.prepare()
-            exo.play()
-            player.value = PlayerState(
-                book = book,
-                chapters = files.map { chapterTitle(it.name.orEmpty()) },
-            )
+        persistCurrent()
+        val files = withContext(Dispatchers.IO) {
+            Library.audioFiles(getApplication<Application>(), tree, book.folderName)
         }
+        if (files.isEmpty()) {
+            messages.tryEmit("Файлы не найдены. Скачайте книгу")
+            return
+        }
+        val saved = store.readProgress(book.slug)?.takeIf { it.index in files.indices }
+        val index = saved?.index ?: 0
+        val position = saved?.position ?: 0L
+        exo.setMediaItems(files.map { MediaItem.fromUri(it.uri) }, index, position)
+        exo.prepare()
+        if (autoPlay) exo.play()
+        player.value = PlayerState(
+            book = book,
+            chapters = files.map { chapterTitle(it.name.orEmpty()) },
+            index = index,
+            position = position,
+        )
+        store.saveProgress(book.slug, Progress(index, position))
+    }
+
+    private fun snapshot(): Pair<String, Progress>? {
+        val book = player.value.book ?: return null
+        if (exo.mediaItemCount == 0) return null
+        return book.slug to Progress(exo.currentMediaItemIndex, exo.currentPosition.coerceAtLeast(0))
+    }
+
+    private suspend fun persistCurrent() {
+        snapshot()?.let { (slug, progress) -> store.saveProgress(slug, progress) }
+    }
+
+    private fun saveNow() {
+        viewModelScope.launch { persistCurrent() }
     }
 
     fun togglePlay() {
@@ -240,9 +281,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        snapshot()?.let { (slug, progress) ->
+            CoroutineScope(Dispatchers.IO).launch { store.saveProgress(slug, progress) }
+        }
         exo.release()
     }
 
     private fun chapterTitle(fileName: String): String =
         fileName.substringBeforeLast('.').replace(Regex("^\\d+\\s*"), "").trim()
+
+    private companion object {
+        const val SAVE_INTERVAL_MS = 5_000L
+    }
 }
