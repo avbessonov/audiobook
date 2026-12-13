@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Card
@@ -46,6 +47,7 @@ fun FavoritesScreen(vm: AppViewModel) {
     val favorites by vm.favorites.collectAsState()
     val folder by vm.folderUri.collectAsState()
     val counts by vm.localCounts.collectAsState()
+    val progress by vm.downloadProgress.collectAsState()
 
     if (favorites.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -59,13 +61,13 @@ fun FavoritesScreen(vm: AppViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(favorites, key = { it.slug }) { book ->
-            FavoriteCard(vm, book, folder, counts[book.slug] ?: -1)
+            FavoriteCard(vm, book, folder, counts[book.slug] ?: -1, progress.containsKey(book.slug))
         }
     }
 }
 
 @Composable
-private fun FavoriteCard(vm: AppViewModel, book: FavoriteBook, folder: String?, count: Int) {
+private fun FavoriteCard(vm: AppViewModel, book: FavoriteBook, folder: String?, count: Int, downloading: Boolean) {
     val context = LocalContext.current
 
     Card(Modifier.fillMaxWidth()) {
@@ -89,8 +91,10 @@ private fun FavoriteCard(vm: AppViewModel, book: FavoriteBook, folder: String?, 
                 Text(
                     when {
                         count < 0 -> "Проверка файлов…"
+                        downloading -> "Скачивается…"
                         count == 0 -> "Не скачано"
-                        else -> "Скачано файлов: $count из ${book.tracksCount}"
+                        book.tracksCount > 0 -> "Скачано файлов: $count из ${book.tracksCount}"
+                        else -> "Скачано файлов: $count"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (count > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -99,6 +103,13 @@ private fun FavoriteCard(vm: AppViewModel, book: FavoriteBook, folder: String?, 
                     if (count > 0) {
                         IconButton(onClick = { vm.play(book) }) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = "Слушать")
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { vm.downloadFavorite(book) },
+                            enabled = folder != null && !downloading,
+                        ) {
+                            Icon(Icons.Filled.Download, contentDescription = "Скачать")
                         }
                     }
                     IconButton(
